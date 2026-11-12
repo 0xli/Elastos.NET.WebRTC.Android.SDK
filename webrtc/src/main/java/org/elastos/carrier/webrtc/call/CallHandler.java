@@ -63,4 +63,13 @@ public interface CallHandler {
      */
     void onMessage(ByteBuffer buffer, boolean binary);
 
+    /** Callee sent {@code event:"ringing"} for this callId. */
+    default void onRemoteRinging(String callId) {}
+
+    /** The Carrier offer invite was handed to the native send. */
+    default void onCarrierOfferSent(String callId) {}
+
+    /** The Carrier offer invite threw or was rejected. */
+    default void onCarrierInviteFailed(String callId, String error) {}
+
 }

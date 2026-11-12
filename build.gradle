@@ -18,6 +18,7 @@ allprojects {
     repositories {
         google()
         mavenCentral()
+        maven { url uri("${rootDir}/../beaglechat/local-maven") }
         maven { url "https://google.github.io/webrtc-android/maven" }
         maven { url = uri("https://raw.githubusercontent.com/alexgreench/google-webrtc/master") }
     }

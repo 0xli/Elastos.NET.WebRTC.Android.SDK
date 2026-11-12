@@ -44,7 +44,8 @@ android {
 dependencies {
     api fileTree(dir: 'libs', include: ['*.jar'])
 
-    implementation 'org.webrtc:google-webrtc:1.0.30039'
+    // 16 KB page-size aligned native lib (replaces ancient google-webrtc:1.0.30039)
+    implementation 'io.github.webrtc-sdk:android:137.7151.03'
     implementation 'org.awaitility:awaitility:3.0.0'
     implementation 'com.google.guava:guava:28.1-android'
     implementation 'org.apache.commons:commons-lang3:3.9'
@@ -56,7 +57,7 @@ dependencies {
     implementation 'androidx.annotation:annotation:1.0.0'
 
     // Provided by the host app (BeagleChat); keeps Carrier out of the published AAR.
-    compileOnly 'org.elastos:carrier:6.0.4'
+    compileOnly 'org.elastos:carrier:6.0.5-beagle1'
 
     testImplementation 'junit:junit:4.12'
     testImplementation 'org.assertj:assertj-core:3.11.1'

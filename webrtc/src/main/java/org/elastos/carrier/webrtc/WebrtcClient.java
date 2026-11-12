@@ -56,6 +56,7 @@ import org.webrtc.StatsReport;
 import org.webrtc.SurfaceViewRenderer;
 import org.webrtc.VideoCapturer;
 import org.webrtc.VideoSink;
+import org.webrtc.RendererCommon;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
@@ -118,6 +119,9 @@ public class WebrtcClient extends CarrierExtension {
     // echoed on every signalling message (offer/answer/candidate/bye) so peers — notably
     // the iOS CallKit-based client — can match each message to the correct call session.
     private String currentCallId;
+    /** Set by the app so the Carrier offer, push, and socket room share one id. */
+    private String preparedOutgoingCallId;
+    private String ringingSentForCallId;
 
     /**
      * Pace Carrier inviteFriend sends. A new invite to the same peer can replace an
@@ -256,7 +260,12 @@ public class WebrtcClient extends CarrierExtension {
                 defaultPeerConnectionParameters, videoEnabled, dataEnabled);
         // Fresh UUID identifies this call on the wire. Uppercase + hyphens matches the
         // format the iOS CallKit-based client uses for its own callIds.
-        this.currentCallId = UUID.randomUUID().toString().toUpperCase();
+        // A prepared id keeps the push payload and the socket room on the same call.
+        if (!TextUtils.isEmpty(preparedOutgoingCallId)) {
+            this.currentCallId = preparedOutgoingCallId;
+        } else {
+            this.currentCallId = UUID.randomUUID().toString().toUpperCase();
+        }
 
         // make call, just send offer to remote peer
         this.setCallState(CallState.CONNECTING);
@@ -306,6 +315,17 @@ public class WebrtcClient extends CarrierExtension {
         return this.remoteUserId;
     }
 
+    /**
+     * Call before {@link #makeCall} so every retry reuses the same id.
+     */
+    public void prepareOutgoingCallId(String callId) {
+        this.preparedOutgoingCallId = callId;
+    }
+
+    public String getCurrentCallId() {
+        return currentCallId;
+    }
+
     public void hangupCall() {
         this.setCallState(CallState.INIT);
         // Drop queued answer/candidates; bye must not sit behind them or be cleared.
@@ -318,6 +338,15 @@ public class WebrtcClient extends CarrierExtension {
     }
 
     public void renderVideo(SurfaceViewRenderer localRenderer, SurfaceViewRenderer remoteRenderer) {
+        renderVideo(localRenderer, remoteRenderer, null);
+    }
+
+    /**
+     * @param remoteEvents optional; used to adapt layout for landscape screen-share
+     *                     frames (width &gt; height) on a portrait phone.
+     */
+    public void renderVideo(SurfaceViewRenderer localRenderer, SurfaceViewRenderer remoteRenderer,
+                            RendererCommon.RendererEvents remoteEvents) {
         if (localRenderer == null || remoteRenderer == null)
             throw new IllegalArgumentException("Invalid video render");
 
@@ -332,7 +361,7 @@ public class WebrtcClient extends CarrierExtension {
             Log.w(TAG, "renderVideo: local renderer already initialized, skipping init", e);
         }
         try {
-            this.remoteVideoRenderer.init(eglBase.getEglBaseContext(), null);
+            this.remoteVideoRenderer.init(eglBase.getEglBaseContext(), remoteEvents);
         } catch (IllegalStateException e) {
             Log.w(TAG, "renderVideo: remote renderer already initialized, skipping init", e);
         }
@@ -492,6 +521,8 @@ public class WebrtcClient extends CarrierExtension {
         remoteSinks = Arrays.asList(new VideoSink[]{remoteProxyVideoSink});
         peerConnectionParameters = defaultPeerConnectionParameters;
         currentCallId = null;
+        preparedOutgoingCallId = null;
+        ringingSentForCallId = null;
         remoteSdp = null;
         remoteIceList = null;
     }
@@ -599,13 +630,8 @@ public class WebrtcClient extends CarrierExtension {
         SessionDescription sdp = new SessionDescription(
                 SessionDescription.Type.fromCanonicalForm("offer"), sdpStr
         );
-        // save remote sdp
-        remoteSdp = sdp;
-        // Capture the caller's callId so subsequent answer/candidate/bye messages echo it.
-        // Peers that key signalling by callId (e.g. iOS CallKit) require this to match
-        // replies to the originating call session.
         String offerCallId = json.optString(MessageKey.callId.name(), "");
-        this.currentCallId = TextUtils.isEmpty(offerCallId) ? null : offerCallId;
+
         JSONArray options = json.optJSONArray(MessageKey.options.name());
         boolean audio = false;
         boolean video = false;
@@ -624,13 +650,110 @@ public class WebrtcClient extends CarrierExtension {
                 }
             }
         }
+
+        // Mid-call renegotiation (JS peer screen-share start/stop). ANY offer
+        // while our PC is live must answer in place — falling through to
+        // onInvite re-arms ringing and never binds the share (seen 2026-08-21:
+        // share toggle arrived as offer + onInvite, video still recvonly → black).
+        boolean sameCall = !TextUtils.isEmpty(offerCallId)
+                && !TextUtils.isEmpty(currentCallId)
+                && offerCallId.equalsIgnoreCase(currentCallId);
+        boolean live = callState == CallState.ACTIVE || callState == CallState.CONNECTING;
+        boolean livePc = live && callInitialed && carrierPeerConnectionClient != null;
+        if (livePc) {
+            Log.d(TAG, "handleOffer: renegotiation for live call offerId=" + offerCallId
+                    + " currentId=" + currentCallId + " sameCall=" + sameCall
+                    + " audio=" + audio + " video=" + video
+                    + " sdpHasVideo=" + sdpStr.contains("m=video")
+                    + " sdpVideoRecvOnly=" + sdpLooksVideoRecvOnly(sdpStr));
+            if (!TextUtils.isEmpty(offerCallId) && !sameCall) {
+                currentCallId = offerCallId;
+            }
+            remoteSdp = sdp;
+            if (video || sdpStr.contains("m=video")) {
+                pendingOfferVideoEnabled = true;
+            }
+            carrierPeerConnectionClient.applyRenegotiationOffer(sdp);
+            try {
+                android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+                for (int delayMs : new int[]{300, 800, 1500}) {
+                    h.postDelayed(() -> {
+                        try {
+                            if (carrierPeerConnectionClient != null) {
+                                carrierPeerConnectionClient.bindRemoteVideoTrack();
+                            }
+                        } catch (Exception e) {
+                            Log.w(TAG, "handleOffer: rebind remote video after renegotiation", e);
+                        }
+                    }, delayMs);
+                }
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+
+        // Duplicate offer for a still-ringing call (store-and-forward replay).
+        if (sameCall && callState == CallState.RINGING) {
+            Log.d(TAG, "handleOffer: duplicate offer for pending call " + offerCallId + "; dropping");
+            return;
+        }
+
+        // New incoming call.
+        remoteSdp = sdp;
+        this.currentCallId = TextUtils.isEmpty(offerCallId) ? null : offerCallId;
         pendingOfferAudioEnabled = audio;
         pendingOfferVideoEnabled = video;
         pendingOfferDataEnabled = data;
         this.setCallState(CallState.RINGING);
         signalingParameters = new SignalingParameters(getIceServers(), false, remoteUserId, null, null);
-        // emit user callback
+        sendRingingOnce(this.currentCallId);
         callHandler.onInvite(remoteUserId, audio, video, data);
+    }
+
+    /** Once per callId, on the Carrier channel, before the call UI is shown. */
+    private void sendRingingOnce(String callId) {
+        if (TextUtils.isEmpty(callId) || TextUtils.isEmpty(remoteUserId)) {
+            return;
+        }
+        if (callId.equalsIgnoreCase(ringingSentForCallId)) {
+            return;
+        }
+        ringingSentForCallId = callId;
+        JSONObject json = new JSONObject();
+        jsonPut(json, MessageKey.type.name(), MessageType.EVENT.getValue());
+        jsonPut(json, "event", "ringing");
+        jsonPut(json, MessageKey.callId.name(), callId);
+        try {
+            inviteFriend(remoteUserId, json.toString(), friendInviteResponseHandler);
+            Log.d(TAG, "sendRinging " + callId);
+        } catch (CarrierException e) {
+            Log.e(TAG, "sendRinging failed", e);
+        }
+    }
+
+    private void handleEvent(JSONObject json) {
+        if (!isCurrentCallMessage(json)) {
+            return;
+        }
+        String event = json.optString("event", "");
+        if ("ringing".equalsIgnoreCase(event) && callHandler != null) {
+            callHandler.onRemoteRinging(json.optString(MessageKey.callId.name(), currentCallId));
+        }
+    }
+
+    private static boolean sdpLooksVideoRecvOnly(String sdp) {
+        if (sdp == null || !sdp.contains("m=video")) {
+            return false;
+        }
+        int v = sdp.indexOf("m=video");
+        int next = sdp.indexOf("\nm=", v + 1);
+        if (next < 0) {
+            next = sdp.indexOf("\r\nm=", v + 1);
+        }
+        String block = next < 0 ? sdp.substring(v) : sdp.substring(v, next);
+        return block.contains("a=recvonly")
+                && !block.contains("a=sendrecv")
+                && !block.contains("a=sendonly");
     }
 
     private void handleAnswer(JSONObject json) {
@@ -783,6 +906,9 @@ public class WebrtcClient extends CarrierExtension {
                     break;
                 case BYE:
                     handleBye(json);
+                    break;
+                case EVENT:
+                    handleEvent(json);
                     break;
             }
         } catch (JSONException e) {
@@ -980,9 +1106,15 @@ public class WebrtcClient extends CarrierExtension {
                 Log.d(TAG, "send: SDP invite sent — candidates blocked until +"
                         + POST_SDP_BEFORE_CANDIDATES_MS + "ms");
             }
+            if (message.contains("\"type\":\"offer\"") && callHandler != null) {
+                callHandler.onCarrierOfferSent(currentCallId);
+            }
         } catch (CarrierException e) {
             e.printStackTrace();
             Log.e(TAG, "send: carrier send message error: " + e.getMessage());
+            if (message.contains("\"type\":\"offer\"") && callHandler != null) {
+                callHandler.onCarrierInviteFailed(currentCallId, e.getMessage());
+            }
         }
         if (!sendQueue.isEmpty() && !sendPumpScheduled) {
             long nextDelay = MIN_INVITE_SEND_GAP_MS;
@@ -1198,6 +1330,7 @@ public class WebrtcClient extends CarrierExtension {
         CANDIDATE("candidate"),
         REMOVAL_CANDIDATES("removal-candidates"),
         BYE("bye"),
+        EVENT("event"),
         ;
 
         private String value;
@@ -1256,10 +1389,14 @@ public class WebrtcClient extends CarrierExtension {
     private class PCEvents implements PeerConnectionEvents {
         @Override
         public void onLocalDescription(SessionDescription sdp) {
-            if (initiator) {
-                sendOfferSdp(sdp);
-            } else {
+            // Always follow the SDP type. Using the call-setup `initiator` flag
+            // here broke screen-share renegotiation: when Android originated the
+            // call, the mid-call ANSWER was wrapped and sent as type=offer, so
+            // the JS peer never applied it and the share stayed black.
+            if (sdp != null && sdp.type == SessionDescription.Type.ANSWER) {
                 sendAnswerSdp(sdp);
+            } else {
+                sendOfferSdp(sdp);
             }
         }
 

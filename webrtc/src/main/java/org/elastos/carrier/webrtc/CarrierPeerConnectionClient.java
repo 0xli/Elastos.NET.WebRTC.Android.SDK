@@ -169,6 +169,13 @@ public class CarrierPeerConnectionClient {
     @Nullable
     private List<IceCandidate> queuedRemoteCandidates;
     private boolean isInitiator;
+    /**
+     * Mid-call re-offer (screen share): wait for setRemote success, then
+     * createAnswer. Also blocks the answerer onSetSuccess branch from treating
+     * a remote-set as a local-set (localDescription is non-null from the prior
+     * negotiation forever).
+     */
+    private boolean renegotiationAnswerPending;
     @Nullable
     private SessionDescription localSdp; // either offer or answer SDP
     @Nullable
@@ -657,8 +664,7 @@ public class CarrierPeerConnectionClient {
         rtcConfig.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
         // Use ECDSA encryption.
         rtcConfig.keyType = PeerConnection.KeyType.ECDSA;
-        // Enable DTLS for normal calls.
-        rtcConfig.enableDtlsSrtp = true;
+        // DTLS-SRTP is always on in modern WebRTC (enableDtlsSrtp removed).
         rtcConfig.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
         peerConnection = factory.createPeerConnection(rtcConfig, pcObserver);
         if (dataChannelEnabled) {
@@ -916,6 +922,100 @@ public class CarrierPeerConnectionClient {
         });
     }
 
+    /**
+     * Apply a mid-call re-offer (e.g. JS peer started screen share) and answer
+     * it in place. Must not race createAnswer ahead of setRemoteDescription —
+     * that fails or no-ops, and the share never arrives.
+     */
+    public void applyRenegotiationOffer(final SessionDescription offer) {
+        executor.execute(() -> {
+            if (peerConnection == null || isError || offer == null) {
+                return;
+            }
+            Log.d(TAG, "PC apply renegotiation offer");
+            renegotiationAnswerPending = true;
+            localSdp = null;
+            // Answerer path for this round even if we originated the call.
+            isInitiator = false;
+
+            String sdpDescription = offer.description;
+            if (preferIsac) {
+                sdpDescription = preferCodec(sdpDescription, AUDIO_CODEC_ISAC, true);
+            }
+            boolean remoteHasVideo = sdpDescription.contains("m=video");
+            if (isVideoCallEnabled() || remoteHasVideo) {
+                sdpDescription =
+                        preferCodec(sdpDescription, getSdpVideoCodecName(peerConnectionParameters), false);
+            }
+            if (peerConnectionParameters.audioStartBitrate > 0) {
+                sdpDescription = setStartBitrate(
+                        AUDIO_CODEC_OPUS, false, sdpDescription, peerConnectionParameters.audioStartBitrate);
+            }
+            SessionDescription sdpRemote = new SessionDescription(offer.type, sdpDescription);
+            peerConnection.setRemoteDescription(sdpObserver, sdpRemote);
+        });
+    }
+
+    /** @deprecated use {@link #applyRenegotiationOffer(SessionDescription)} */
+    public void createAnswerForRenegotiation() {
+        executor.execute(() -> {
+            if (peerConnection != null && !isError) {
+                Log.d(TAG, "PC create ANSWER (renegotiation, legacy)");
+                localSdp = null;
+                isInitiator = false;
+                peerConnection.createAnswer(sdpObserver, answerConstraintsForRemoteOffer());
+            }
+        });
+    }
+
+    private MediaConstraints answerConstraintsForRemoteOffer() {
+        MediaConstraints c = new MediaConstraints();
+        c.mandatory.add(new MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"));
+        // Always willing to receive video on renegotiation — screen share can
+        // add an m=video line to a call that started audio-only.
+        c.mandatory.add(new MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"));
+        return c;
+    }
+
+    /**
+     * Attach the current remote video receiver track to the configured sinks.
+     * Needed after screen-share renegotiation when {@link #onAddTrack} was empty
+     * or the track unmuted on an existing transceiver.
+     */
+    public void bindRemoteVideoTrack() {
+        executor.execute(this::bindRemoteVideoTrackInternal);
+    }
+
+    private void bindRemoteVideoTrackInternal() {
+        if (peerConnection == null || isError || remoteSinks == null) {
+            return;
+        }
+        VideoTrack track = getRemoteVideoTrack();
+        if (track == null) {
+            Log.d(TAG, "bindRemoteVideoTrack: no remote video track yet");
+            return;
+        }
+        if (remoteVideoTrack != null && remoteVideoTrack != track) {
+            for (VideoSink sink : remoteSinks) {
+                try {
+                    remoteVideoTrack.removeSink(sink);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        remoteVideoTrack = track;
+        renderVideo = true;
+        remoteVideoTrack.setEnabled(true);
+        for (VideoSink sink : remoteSinks) {
+            try {
+                remoteVideoTrack.addSink(sink);
+            } catch (Exception e) {
+                Log.w(TAG, "bindRemoteVideoTrack: addSink failed", e);
+            }
+        }
+        Log.d(TAG, "bindRemoteVideoTrack: bound " + track.id());
+    }
+
     public void addRemoteIceCandidate(final IceCandidate candidate) {
         executor.execute(() -> {
             if (peerConnection != null && !isError) {
@@ -951,7 +1051,10 @@ public class CarrierPeerConnectionClient {
             if (preferIsac) {
                 sdpDescription = preferCodec(sdpDescription, AUDIO_CODEC_ISAC, true);
             }
-            if (isVideoCallEnabled()) {
+            // Prefer video codec whenever the remote SDP has a video m-line —
+            // including mid-call screen-share re-offers on an audio-started call.
+            boolean remoteHasVideo = sdpDescription.contains("m=video");
+            if (isVideoCallEnabled() || remoteHasVideo) {
                 sdpDescription =
                         preferCodec(sdpDescription, getSdpVideoCodecName(peerConnectionParameters), false);
             }
@@ -1316,6 +1419,38 @@ public class CarrierPeerConnectionClient {
 
         @Override
         public void onAddTrack(final RtpReceiver receiver, final MediaStream[] mediaStreams) {
+            if (receiver == null) {
+                return;
+            }
+            MediaStreamTrack track = receiver.track();
+            if (!(track instanceof VideoTrack)) {
+                return;
+            }
+            Log.d(TAG, "onAddTrack: remote video " + track.id());
+            executor.execute(() -> {
+                if (peerConnection == null || isError || remoteSinks == null) {
+                    return;
+                }
+                VideoTrack videoTrack = (VideoTrack) track;
+                if (remoteVideoTrack != null && remoteVideoTrack != videoTrack) {
+                    for (VideoSink sink : remoteSinks) {
+                        try {
+                            remoteVideoTrack.removeSink(sink);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                remoteVideoTrack = videoTrack;
+                renderVideo = true;
+                remoteVideoTrack.setEnabled(true);
+                for (VideoSink sink : remoteSinks) {
+                    try {
+                        remoteVideoTrack.addSink(sink);
+                    } catch (Exception e) {
+                        Log.w(TAG, "onAddTrack: addSink failed", e);
+                    }
+                }
+            });
         }
     }
 
@@ -1332,7 +1467,7 @@ public class CarrierPeerConnectionClient {
             if (preferIsac) {
                 sdpDescription = preferCodec(sdpDescription, AUDIO_CODEC_ISAC, true);
             }
-            if (isVideoCallEnabled()) {
+            if (isVideoCallEnabled() || sdpDescription.contains("m=video")) {
                 sdpDescription =
                         preferCodec(sdpDescription, getSdpVideoCodecName(peerConnectionParameters), false);
             }
@@ -1352,6 +1487,22 @@ public class CarrierPeerConnectionClient {
                 if (peerConnection == null || isError) {
                     return;
                 }
+                // Screen-share renegotiation: remote set → createAnswer; local
+                // set → send answer. Do NOT use getLocalDescription()!=null to
+                // decide — it stays non-null after the first negotiation.
+                if (renegotiationAnswerPending) {
+                    if (localSdp == null) {
+                        Log.d(TAG, "Renegotiation remote SDP set — creating answer");
+                        peerConnection.createAnswer(sdpObserver, answerConstraintsForRemoteOffer());
+                    } else {
+                        Log.d(TAG, "Renegotiation local ANSWER set — sending");
+                        renegotiationAnswerPending = false;
+                        events.onLocalDescription(localSdp);
+                        drainCandidates();
+                        bindRemoteVideoTrackInternal();
+                    }
+                    return;
+                }
                 if (isInitiator) {
                     // For offering peer connection we first create offer and set
                     // local SDP, then after receiving answer set remote SDP.
@@ -1368,7 +1519,9 @@ public class CarrierPeerConnectionClient {
                 } else {
                     // For answering peer connection we set remote SDP and then
                     // create answer and set local SDP.
-                    if (peerConnection.getLocalDescription() != null) {
+                    if (localSdp != null
+                            && peerConnection.getLocalDescription() != null
+                            && peerConnection.getRemoteDescription() != null) {
                         // We've just set our local SDP so time to send it, drain
                         // remote and send local ICE candidates.
                         Log.d(TAG, "Local SDP set succesfully");
