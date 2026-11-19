@@ -123,6 +123,86 @@ public class WebrtcClient extends CarrierExtension {
     private String preparedOutgoingCallId;
     private String ringingSentForCallId;
 
+    /** App-owned authenticated transport for one call; media stays in this SDK. */
+    public interface SignalingTransport {
+        void send(String peer, String message) throws CarrierException;
+    }
+    private static final class ExternalSignaling {
+        final String callId;
+        final String peer;
+        final SignalingTransport transport;
+
+        ExternalSignaling(String callId, String peer, SignalingTransport transport) {
+            this.callId = callId;
+            this.peer = peer;
+            this.transport = transport;
+        }
+    }
+    private volatile ExternalSignaling externalSignaling;
+    private final ArrayDeque<String> carrierOfferSignals = new ArrayDeque<>();
+
+    public synchronized void setExternalSignaling(String callId, String peer, SignalingTransport transport) {
+        if (TextUtils.isEmpty(callId) || TextUtils.isEmpty(peer) || transport == null)
+            throw new IllegalArgumentException("A call binding and transport are required");
+        externalSignaling = new ExternalSignaling(callId, peer, transport);
+    }
+
+    public synchronized void clearExternalSignaling(String callId) {
+        if (externalSignaling != null && externalSignaling.callId.equals(callId)) externalSignaling = null;
+    }
+
+    /** Reuse the existing peer connection when the Carrier attempt never rang. */
+    public void moveOutgoingSignaling(String callId, String peer, SignalingTransport transport) throws CarrierException {
+        synchronized (sendLock) {
+            setExternalSignaling(callId, peer, transport);
+            if (callId.equals(currentCallId)) {
+                for (String message : carrierOfferSignals) transport.send(peer, message);
+            }
+            carrierOfferSignals.clear();
+        }
+    }
+
+    /** The app verifies the RSP envelope before calling this. Never accepts another peer/call. */
+    public void receiveExternalSignal(String from, String message) {
+        if (message == null || message.length() > 65536) return;
+        handler.post(() -> {
+            try {
+                JSONObject json = new JSONObject(message);
+                ExternalSignaling binding = externalSignaling;
+                if (binding == null || !binding.peer.equals(from)
+                        || !binding.callId.equals(json.optString("callId"))) return;
+                remoteUserId = from;
+                onCarrierMessage(message, from);
+            } catch (JSONException ignored) { }
+        });
+    }
+
+    private void sendSignaling(String peer, String message) throws CarrierException {
+        ExternalSignaling binding = externalSignaling;
+        if (binding != null && binding.peer.equals(peer)) {
+            try {
+                if (new JSONObject(message).optString("callId").equals(binding.callId)) {
+                    binding.transport.send(peer, message);
+                    return;
+                }
+            } catch (JSONException ignored) { }
+        }
+        if (initiator && currentCallId != null) {
+            try {
+                JSONObject signal = new JSONObject(message);
+                String type = signal.optString("type");
+                if (currentCallId.equals(signal.optString("callId"))) {
+                    synchronized (sendLock) {
+                        if ("offer".equals(type)) carrierOfferSignals.clear();
+                        if (("offer".equals(type) || "candidate".equals(type)) && carrierOfferSignals.size() < 256)
+                            carrierOfferSignals.addLast(message);
+                    }
+                }
+            } catch (JSONException ignored) { }
+        }
+        inviteFriend(peer, message, friendInviteResponseHandler);
+    }
+
     /**
      * Pace Carrier inviteFriend sends. A new invite to the same peer can replace an
      * in-flight one — so answer/offer SDP must be alone on the wire before candidates.
@@ -334,7 +414,6 @@ public class WebrtcClient extends CarrierExtension {
         disconnectFromCallInternal();
         // Keep the singleton HandlerThread alive. quit() used to break every
         // subsequent makeCall/answerCall until process restart.
-        Log.d(TAG, "Disconnect the call with" + remoteUserId);
     }
 
     public void renderVideo(SurfaceViewRenderer localRenderer, SurfaceViewRenderer remoteRenderer) {
@@ -438,17 +517,15 @@ public class WebrtcClient extends CarrierExtension {
      */
     @Override
     protected void onFriendInvite(Carrier carrier, String from, String data) {
-        Log.e(TAG, "carrier friend invite onFriendInviteRequest from: " + from);
-        Log.e(TAG, "carrier friend invite onFriendInviteRequest data: " + data);
         try {
             replyFriendInvite(from, 0, "", "");
         } catch (Exception e) {
             Log.e(TAG, "onFriendInvite: ", e);
         }
         if (data != null && (data.contains("msg") ||  data.contains("type"))) {
+            if (externalSignaling != null) return;
             this.remoteUserId = from;
             onCarrierMessage(data, from);
-            Log.d(TAG, "Get the carrier message: " + data);
         }
     }
 
@@ -468,12 +545,10 @@ public class WebrtcClient extends CarrierExtension {
     // accept the call invite and then send the offer.
     private void initialCall() {
         callInitialed = true;
-        Log.d(TAG, "Connect to carrier user: " + remoteUserId);
         connectionState = ConnectionState.NEW;
         List<PeerConnection.IceServer> iceServers = getIceServers();
         signalingParameters = new SignalingParameters(
                 iceServers, initiator, remoteUserId, null, null);
-        Log.d(TAG, "initialCall() from " + (initiator ? "caller" : "callee") + ": " + currentUserId + ", to: " + remoteUserId);
         if (!signalingParameters.initiator
                 && signalingParameters.offerSdp == null) {
             Log.w(TAG, "No offer SDP from the caller.");
@@ -486,6 +561,7 @@ public class WebrtcClient extends CarrierExtension {
     }
 
     private List<PeerConnection.IceServer> getIceServers() {
+        if (externalSignaling != null) return new ArrayList<>(supplementalIceServers);
         TurnServerInfo turnServerInfo = null;
         try {
             turnServerInfo = getTurnServerInfo();
@@ -521,6 +597,7 @@ public class WebrtcClient extends CarrierExtension {
         remoteSinks = Arrays.asList(new VideoSink[]{remoteProxyVideoSink});
         peerConnectionParameters = defaultPeerConnectionParameters;
         currentCallId = null;
+        synchronized (sendLock) { carrierOfferSignals.clear(); }
         preparedOutgoingCallId = null;
         ringingSentForCallId = null;
         remoteSdp = null;
@@ -568,13 +645,11 @@ public class WebrtcClient extends CarrierExtension {
         }
 
         sendOffer(sdp, offerAudioEnabled, peerConnectionParameters.videoCallEnabled, peerConnectionParameters.dataChannelParameters != null);
-        Log.d(TAG, "sendOfferSdp() from " + currentUserId + ", to: " + remoteUserId);
     }
 
     // Send local answer SDP to the other participant.
     private void sendAnswerSdp(final SessionDescription sdp) {
         sendAnswer(sdp);
-        Log.d(TAG, "sendAnswerSdp() from " + currentUserId + ", to: " + remoteUserId);
     }
 
     // Send Ice candidate to the other participant.
@@ -586,7 +661,6 @@ public class WebrtcClient extends CarrierExtension {
                 return;
             }
             sendCandidate(candidate);
-            Log.d(TAG, "sendLocalIceCandidate() from " + currentUserId + ", to: " + remoteUserId);
         } else {
             // Call receiver sends ice candidates to peer.
             sendCandidate(candidate);
@@ -606,7 +680,6 @@ public class WebrtcClient extends CarrierExtension {
             // Call receiver sends ice candidates to peer.
             sendRemovalCandidates(candidates);
         }
-        Log.d(TAG, "sendLocalIceCandidateRemovals() from " + currentUserId + ", to: " + remoteUserId);
     }
 
     private void initialWebrtc() {
@@ -724,7 +797,7 @@ public class WebrtcClient extends CarrierExtension {
         jsonPut(json, "event", "ringing");
         jsonPut(json, MessageKey.callId.name(), callId);
         try {
-            inviteFriend(remoteUserId, json.toString(), friendInviteResponseHandler);
+            sendSignaling(remoteUserId, json.toString());
             Log.d(TAG, "sendRinging " + callId);
         } catch (CarrierException e) {
             Log.e(TAG, "sendRinging failed", e);
@@ -869,12 +942,11 @@ public class WebrtcClient extends CarrierExtension {
     // (passed to Carrier client constructor).
     private void onCarrierMessage(final String msg, String from) {
         try {
-            Log.d(TAG, "onCarrierMessage: " + msg);
             JSONObject json = new JSONObject(msg);
             String type = json.optString(MessageKey.type.name(), "");
             MessageType messageType = MessageType.getType(type);
             if (messageType == null) {
-                Log.e(TAG, "onCarrierMessage: handle call message error, type is null -> " + msg);
+                Log.e(TAG, "onCarrierMessage: handle call message error, type is invalid");
                 return;
             }
             Log.d(TAG, "onCarrierMessage: handle message -> " + messageType);
@@ -912,7 +984,7 @@ public class WebrtcClient extends CarrierExtension {
                     break;
             }
         } catch (JSONException e) {
-            Log.e(TAG, "onCarrierMessage: error -> " + msg);
+            Log.e(TAG, "onCarrierMessage: invalid signal");
         }
     }
 
@@ -1062,8 +1134,7 @@ public class WebrtcClient extends CarrierExtension {
         }
         synchronized (sendLock) {
             sendQueue.addLast(message);
-            Log.d(TAG, "send: queued (" + sendQueue.size() + " pending) type~"
-                    + message.substring(0, Math.min(40, message.length())));
+            Log.d(TAG, "send: queued (" + sendQueue.size() + " pending)");
             pumpSendQueueLocked();
         }
     }
@@ -1098,8 +1169,7 @@ public class WebrtcClient extends CarrierExtension {
         }
         boolean isSdp = message.contains("\"type\":\"offer\"") || message.contains("\"type\":\"answer\"");
         try {
-            Log.d(TAG, "Calling control command : " + message);
-            inviteFriend(remoteUserId, message, friendInviteResponseHandler);
+            sendSignaling(remoteUserId, message);
             lastInviteSendAtMs = System.currentTimeMillis();
             if (isSdp) {
                 candidatesAllowedAtMs = lastInviteSendAtMs + POST_SDP_BEFORE_CANDIDATES_MS;
@@ -1285,8 +1355,7 @@ public class WebrtcClient extends CarrierExtension {
         jsonPut(json, MessageKey.reason.name(), reason.getValue());
         String message = json.toString();
         try {
-            Log.d(TAG, "Calling control command (bye immediate): " + message);
-            inviteFriend(remoteUserId, message, friendInviteResponseHandler);
+            sendSignaling(remoteUserId, message);
         } catch (CarrierException e) {
             Log.e(TAG, "sendByeImmediate: " + e.getMessage());
         }
@@ -1378,8 +1447,7 @@ public class WebrtcClient extends CarrierExtension {
 
         @Override
         public void onReceived(String from, int status, String reason, String data) {
-            Log.d(TAG, "carrier friend invite onReceived from: " + from
-                    + " status=" + status + " reason=" + reason);
+            Log.d(TAG, "Carrier friend invite response status=" + status);
         }
     }
 
