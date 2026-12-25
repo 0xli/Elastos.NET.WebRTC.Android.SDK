@@ -122,6 +122,8 @@ public class WebrtcClient extends CarrierExtension {
     /** Set by the app so the Carrier offer, push, and socket room share one id. */
     private String preparedOutgoingCallId;
     private String ringingSentForCallId;
+    /** Counts peer connections, so a late event of a closed one never ends the next call. */
+    private volatile int connectionSerial;
 
     /** App-owned authenticated transport for one call; media stays in this SDK. */
     public interface SignalingTransport {
@@ -686,6 +688,7 @@ public class WebrtcClient extends CarrierExtension {
         if (eglBase == null) {
             eglBase = EglBase.create();
         }
+        connectionSerial++;
         // Create peer connection client.
         carrierPeerConnectionClient = new CarrierPeerConnectionClient(
                 context, getIceServers(), eglBase, peerConnectionParameters, new PCEvents(), callHandler);
@@ -1455,6 +1458,8 @@ public class WebrtcClient extends CarrierExtension {
      * PeerConnectionEvents implement
      */
     private class PCEvents implements PeerConnectionEvents {
+        private final int serial = connectionSerial;
+
         @Override
         public void onLocalDescription(SessionDescription sdp) {
             // Always follow the SDP type. Using the call-setup `initiator` flag
@@ -1496,6 +1501,13 @@ public class WebrtcClient extends CarrierExtension {
 
         @Override
         public void onDisconnected() {
+            // The app closes its call screen on this event, so the call ends here too:
+            // tell the other side, close the connection, go back to INIT (as handleBye does).
+            if (callState == CallState.INIT || serial != connectionSerial) return;
+            Log.d(TAG, "onDisconnected: connection lost, ending the call");
+            clearSendQueue();
+            sendByeImmediate(CallReason.NORMAL_HANGUP);
+            disconnectFromCallInternal();
             callHandler.onEndCall(CallReason.NORMAL_HANGUP);
         }
 
