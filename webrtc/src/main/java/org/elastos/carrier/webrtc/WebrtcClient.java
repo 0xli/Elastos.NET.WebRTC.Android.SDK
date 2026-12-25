@@ -225,6 +225,7 @@ public class WebrtcClient extends CarrierExtension {
     private static final long MIN_INVITE_SEND_GAP_MS = 350L;
     private static final long POST_SDP_BEFORE_CANDIDATES_MS = 1600L;
     private static final long CANDIDATE_BATCH_DELAY_MS = 200L;
+    private static final long ANSWER_RETRY_MS = 1000L;
     private final List<IceCandidate> pendingLocalCandidates = new ArrayList<>();
     private final Runnable flushCandidatesRunnable = this::flushPendingLocalCandidates;
     private final Runnable sendPumpRunnable = () -> {
@@ -1357,6 +1358,15 @@ public class WebrtcClient extends CarrierExtension {
             Log.e(TAG, "send: carrier send message error: " + e.getMessage());
             if (message.contains("\"type\":\"offer\"") && callHandler != null) {
                 callHandler.onCarrierInviteFailed(currentCallId, e.getMessage());
+            } else if (!initiator && callState == CallState.CONNECTING
+                    && CallPeerRule.ringing(ringStartedAtMs, SystemClock.elapsedRealtime())) {
+                // Answered right after a start, before the friend is connected: keep the order, try again.
+                sendQueue.addFirst(message);
+                if (!sendPumpScheduled) {
+                    sendPumpScheduled = true;
+                    handler.postDelayed(sendPumpRunnable, ANSWER_RETRY_MS);
+                }
+                return;
             }
         }
         if (!sendQueue.isEmpty() && !sendPumpScheduled) {
