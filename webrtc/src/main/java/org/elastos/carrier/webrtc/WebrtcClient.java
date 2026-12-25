@@ -25,6 +25,7 @@ package org.elastos.carrier.webrtc;
 import android.content.Context;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Log;
 
@@ -124,6 +125,10 @@ public class WebrtcClient extends CarrierExtension {
     private String ringingSentForCallId;
     /** Counts peer connections, so a late event of a closed one never ends the next call. */
     private volatile int connectionSerial;
+    /** When the incoming call began to ring (elapsedRealtime); 0 when nothing rings. */
+    private volatile long ringStartedAtMs;
+    /** The connection reported an error; the app may already have closed its screen. */
+    private volatile boolean connectionFailed;
 
     /** App-owned authenticated transport for one call; media stays in this SDK. */
     public interface SignalingTransport {
@@ -380,6 +385,7 @@ public class WebrtcClient extends CarrierExtension {
      * Hangup/reject the call invitation.
      */
     public void rejectCall() throws WebrtcException {
+        ringStartedAtMs = 0L;
         clearSendQueue();
         sendByeImmediate(CallReason.REJECT);
     }
@@ -526,8 +532,54 @@ public class WebrtcClient extends CarrierExtension {
         }
         if (data != null && (data.contains("msg") ||  data.contains("type"))) {
             if (externalSignaling != null) return;
-            this.remoteUserId = from;
-            onCarrierMessage(data, from);
+            if (isForCurrentPeer(from, data)) onCarrierMessage(data, from);
+        }
+    }
+
+    /** A call has one peer. Another friend's offer gets "busy"; the call in progress goes on. */
+    private boolean isForCurrentPeer(String from, String data) {
+        JSONObject json;
+        try {
+            json = new JSONObject(data);
+        } catch (JSONException e) {
+            Log.e(TAG, "onFriendInvite: invalid signal");
+            return false;
+        }
+        boolean offer = MessageType.OFFER == MessageType.getType(json.optString(MessageKey.type.name(), ""));
+        switch (CallPeerRule.decide(isInCall(), remoteUserId, from, offer)) {
+            case HANDLE:
+                return true;
+            case REPLY_BUSY:
+                Log.d(TAG, "offer from another friend during a call: busy");
+                sendBusy(from, json.optString(MessageKey.callId.name(), ""));
+                return false;
+            default:
+                Log.d(TAG, "message from another friend during a call: ignored");
+                return false;
+        }
+    }
+
+    private boolean isInCall() {
+        switch (callState) {
+            case CONNECTING:
+            case ACTIVE:
+                return !connectionFailed;
+            case RINGING:
+                return CallPeerRule.ringing(ringStartedAtMs, SystemClock.elapsedRealtime());
+            default:
+                return false;
+        }
+    }
+
+    private void sendBusy(String peer, String callId) {
+        JSONObject json = new JSONObject();
+        jsonPut(json, MessageKey.type.name(), MessageType.BYE.getValue());
+        if (!TextUtils.isEmpty(callId)) jsonPut(json, MessageKey.callId.name(), callId);
+        jsonPut(json, MessageKey.reason.name(), "busy");
+        try {
+            inviteFriend(peer, json.toString(), friendInviteResponseHandler);
+        } catch (CarrierException e) {
+            Log.e(TAG, "sendBusy: " + e.getMessage());
         }
     }
 
@@ -547,6 +599,7 @@ public class WebrtcClient extends CarrierExtension {
     // accept the call invite and then send the offer.
     private void initialCall() {
         callInitialed = true;
+        connectionFailed = false;
         connectionState = ConnectionState.NEW;
         List<PeerConnection.IceServer> iceServers = getIceServers();
         signalingParameters = new SignalingParameters(
@@ -585,6 +638,8 @@ public class WebrtcClient extends CarrierExtension {
     // Disconnect from call and send bye messages - runs on a local looper thread.
     private void disconnectFromCallInternal() {
         callInitialed = false;
+        connectionFailed = false;
+        ringStartedAtMs = 0L;
         Log.d(TAG, "Disconnect. Connection state: " + connectionState);
         if (connectionState == ConnectionState.CONNECTED) {
             Log.d(TAG, "Closing call.");
@@ -696,7 +751,7 @@ public class WebrtcClient extends CarrierExtension {
         carrierPeerConnectionClient.createPeerConnectionFactory(options);
     }
 
-    private void handleOffer(JSONObject json) {
+    private void handleOffer(JSONObject json, String from) {
         Log.d(TAG, "handleOffer: ");
         if (json == null) {
             Log.e(TAG, "handleOffer: error, json message is null");
@@ -736,6 +791,12 @@ public class WebrtcClient extends CarrierExtension {
                 && offerCallId.equalsIgnoreCase(currentCallId);
         boolean live = callState == CallState.ACTIVE || callState == CallState.CONNECTING;
         boolean livePc = live && callInitialed && carrierPeerConnectionClient != null;
+        if (livePc && !from.equals(remoteUserId)) {
+            // Only a failed connection gets here (see isInCall): close it, then ring.
+            disconnectFromCallInternal();
+            sameCall = false;
+            livePc = false;
+        }
         if (livePc) {
             Log.d(TAG, "handleOffer: renegotiation for live call offerId=" + offerCallId
                     + " currentId=" + currentCallId + " sameCall=" + sameCall
@@ -775,6 +836,8 @@ public class WebrtcClient extends CarrierExtension {
         }
 
         // New incoming call.
+        remoteUserId = from;
+        ringStartedAtMs = SystemClock.elapsedRealtime();
         remoteSdp = sdp;
         this.currentCallId = TextUtils.isEmpty(offerCallId) ? null : offerCallId;
         pendingOfferAudioEnabled = audio;
@@ -955,7 +1018,7 @@ public class WebrtcClient extends CarrierExtension {
             Log.d(TAG, "onCarrierMessage: handle message -> " + messageType);
             switch (messageType) {
                 case OFFER:
-                    handleOffer(json);
+                    handleOffer(json, from);
                     break;
                 case ANSWER:
                     if (!isCurrentCallMessage(json)) {
@@ -1522,6 +1585,7 @@ public class WebrtcClient extends CarrierExtension {
 
         @Override
         public void onPeerConnectionError(String description) {
+            if (serial == connectionSerial) connectionFailed = true;
             callHandler.onConnectionError(description);
         }
 
