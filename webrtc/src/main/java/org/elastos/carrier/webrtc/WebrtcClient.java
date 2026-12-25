@@ -390,6 +390,59 @@ public class WebrtcClient extends CarrierExtension {
         sendByeImmediate(CallReason.REJECT);
     }
 
+    /**
+     * Decline a call this client holds no state for: the app was closed while it rang and
+     * has just started again. The same message as {@link #rejectCall()}, sent again until the
+     * caller's side confirms it, and only while the call can still be ringing.
+     *
+     * @param ringLeftMs how long the caller still waits
+     */
+    public void declineCall(String peer, String callId, long ringLeftMs) {
+        if (TextUtils.isEmpty(peer) || TextUtils.isEmpty(callId) || ringLeftMs <= 0) return;
+        JSONObject json = new JSONObject();
+        jsonPut(json, MessageKey.type.name(), MessageType.BYE.getValue());
+        jsonPut(json, MessageKey.callId.name(), callId);
+        jsonPut(json, MessageKey.reason.name(), CallReason.REJECT.getValue());
+        new Decline(peer, json.toString(), SystemClock.elapsedRealtime() + ringLeftMs).run();
+    }
+
+    private final class Decline implements Runnable, FriendInviteResponseHandler {
+        private final String peer;
+        private final String message;
+        private final long ringEndsAtMs;
+        private volatile boolean confirmed;
+        private int sent;
+
+        Decline(String peer, String message, long ringEndsAtMs) {
+            this.peer = peer;
+            this.message = message;
+            this.ringEndsAtMs = ringEndsAtMs;
+        }
+
+        @Override
+        public void run() {
+            if (confirmed) return;
+            boolean failed = false;
+            try {
+                inviteFriend(peer, message, this);
+                sent++;
+                Log.d(TAG, "decline sent, " + sent);
+            } catch (CarrierException e) {
+                failed = true;
+                Log.d(TAG, "decline not sent yet: " + e.getMessage());
+            }
+            long delay = DeclineRule.nextDelayMs(confirmed, sent, failed,
+                    SystemClock.elapsedRealtime(), ringEndsAtMs);
+            if (delay >= 0) handler.postDelayed(this, delay);
+        }
+
+        @Override
+        public void onReceived(String from, int status, String reason, String data) {
+            confirmed = true;
+            Log.d(TAG, "decline confirmed");
+        }
+    }
+
     public CallState getCallState() {
         return this.callState;
     }
