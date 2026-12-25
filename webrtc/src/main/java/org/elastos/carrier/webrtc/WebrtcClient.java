@@ -129,6 +129,8 @@ public class WebrtcClient extends CarrierExtension {
     private volatile long ringStartedAtMs;
     /** The connection reported an error; the app may already have closed its screen. */
     private volatile boolean connectionFailed;
+    /** The ringing call's offer, for an app that is closed and started again meanwhile. */
+    private final KeptOffer keptOffer;
 
     /** App-owned authenticated transport for one call; media stays in this SDK. */
     public interface SignalingTransport {
@@ -248,6 +250,9 @@ public class WebrtcClient extends CarrierExtension {
         this.context = context;
         this.callHandler = callHandler;
         this.friendInviteResponseHandler = new CarrierMessageObserver();
+        this.keptOffer = new KeptOffer(context.getNoBackupFilesDir());
+        // Drops a kept call whose ring window is over.
+        keptOffer.load(null, System.currentTimeMillis());
         this.callState = CallState.INIT;
         this.defaultPeerConnectionParameters = peerConnectionParameters != null
                 ? peerConnectionParameters
@@ -362,6 +367,59 @@ public class WebrtcClient extends CarrierExtension {
     }
 
     /**
+     * Take up a call that rang before the app was closed and started again, so that
+     * {@link #answerCall()} works. The app shows the call; no callback is made.
+     *
+     * @return true if this call is ready to be answered
+     */
+    public synchronized boolean restoreIncomingCall(String callId) {
+        if (TextUtils.isEmpty(callId) || externalSignaling != null) return false;
+        if (isInCall()) {
+            return callState == CallState.RINGING && callId.equalsIgnoreCase(currentCallId) && remoteSdp != null;
+        }
+        long now = System.currentTimeMillis();
+        KeptOffer.Call kept = keptOffer.load(callId, now);
+        if (kept == null) return false;
+        try {
+            JSONObject offer = new JSONObject(kept.messages.get(0));
+            remoteUserId = kept.peer;
+            currentCallId = kept.callId;
+            // The caller already knows that this phone rang.
+            ringingSentForCallId = kept.callId;
+            ringStartedAtMs = SystemClock.elapsedRealtime() - (now - kept.receivedAtMs);
+            takeOffer(offer);
+            setCallState(CallState.RINGING);
+            remoteIceList = null;
+            for (int i = 1; i < kept.messages.size(); i++) {
+                handleCandidate(new JSONObject(kept.messages.get(i)));
+            }
+            Log.d(TAG, "restoreIncomingCall: " + callId + ", " + kept.messages.size() + " messages");
+            return true;
+        } catch (JSONException e) {
+            Log.e(TAG, "restoreIncomingCall: invalid signal");
+            keptOffer.clear();
+            return false;
+        }
+    }
+
+    /** The offer's description and media, for {@link #answerCall()}. */
+    private void takeOffer(JSONObject json) {
+        remoteSdp = new SessionDescription(SessionDescription.Type.fromCanonicalForm("offer"),
+                json.optString(MessageKey.sdp.name(), ""));
+        pendingOfferAudioEnabled = hasOption(json, "audio");
+        pendingOfferVideoEnabled = hasOption(json, "video");
+        pendingOfferDataEnabled = hasOption(json, "data");
+    }
+
+    private static boolean hasOption(JSONObject json, String option) {
+        JSONArray options = json.optJSONArray(MessageKey.options.name());
+        for (int i = 0; options != null && i < options.length(); i++) {
+            if (option.equalsIgnoreCase(options.optString(i, ""))) return true;
+        }
+        return false;
+    }
+
+    /**
      * Answer the call.
      */
     public void answerCall() {
@@ -369,6 +427,7 @@ public class WebrtcClient extends CarrierExtension {
             Log.e(TAG, "answerCall: no remote offer SDP (stale bye may have cleared it) — abort");
             throw new IllegalStateException("answerCall: no remote offer SDP");
         }
+        keptOffer.clear();
         this.initiator = false;
         this.setCallState(CallState.CONNECTING);
         this.peerConnectionParameters = copyPeerConnectionParameters(
@@ -386,6 +445,7 @@ public class WebrtcClient extends CarrierExtension {
      */
     public void rejectCall() throws WebrtcException {
         ringStartedAtMs = 0L;
+        keptOffer.clear();
         clearSendQueue();
         sendByeImmediate(CallReason.REJECT);
     }
@@ -398,6 +458,7 @@ public class WebrtcClient extends CarrierExtension {
      * @param ringLeftMs how long the caller still waits
      */
     public void declineCall(String peer, String callId, long ringLeftMs) {
+        if (keptOffer.load(callId, System.currentTimeMillis()) != null) keptOffer.clear();
         if (TextUtils.isEmpty(peer) || TextUtils.isEmpty(callId) || ringLeftMs <= 0) return;
         JSONObject json = new JSONObject();
         jsonPut(json, MessageKey.type.name(), MessageType.BYE.getValue());
@@ -693,6 +754,7 @@ public class WebrtcClient extends CarrierExtension {
         callInitialed = false;
         connectionFailed = false;
         ringStartedAtMs = 0L;
+        keptOffer.clear();
         Log.d(TAG, "Disconnect. Connection state: " + connectionState);
         if (connectionState == ConnectionState.CONNECTED) {
             Log.d(TAG, "Closing call.");
@@ -816,24 +878,9 @@ public class WebrtcClient extends CarrierExtension {
         );
         String offerCallId = json.optString(MessageKey.callId.name(), "");
 
-        JSONArray options = json.optJSONArray(MessageKey.options.name());
-        boolean audio = false;
-        boolean video = false;
-        boolean data = false;
-        if (options != null && options.length() > 0) {
-            for (int i = 0; i < options.length(); i++) {
-                String o = options.optString(i, "");
-                if ("audio".equalsIgnoreCase(o)) {
-                    audio = true;
-                }
-                if ("video".equalsIgnoreCase(o)) {
-                    video = true;
-                }
-                if ("data".equalsIgnoreCase(o)) {
-                    data = true;
-                }
-            }
-        }
+        boolean audio = hasOption(json, "audio");
+        boolean video = hasOption(json, "video");
+        boolean data = hasOption(json, "data");
 
         // Mid-call renegotiation (JS peer screen-share start/stop). ANY offer
         // while our PC is live must answer in place — falling through to
@@ -889,15 +936,15 @@ public class WebrtcClient extends CarrierExtension {
         }
 
         // New incoming call.
-        remoteUserId = from;
-        ringStartedAtMs = SystemClock.elapsedRealtime();
-        remoteSdp = sdp;
-        this.currentCallId = TextUtils.isEmpty(offerCallId) ? null : offerCallId;
-        pendingOfferAudioEnabled = audio;
-        pendingOfferVideoEnabled = video;
-        pendingOfferDataEnabled = data;
-        this.setCallState(CallState.RINGING);
-        signalingParameters = new SignalingParameters(getIceServers(), false, remoteUserId, null, null);
+        synchronized (this) {
+            remoteUserId = from;
+            ringStartedAtMs = SystemClock.elapsedRealtime();
+            this.currentCallId = TextUtils.isEmpty(offerCallId) ? null : offerCallId;
+            takeOffer(json);
+            keptOffer.keep(from, currentCallId, System.currentTimeMillis(), json.toString());
+            this.setCallState(CallState.RINGING);
+            signalingParameters = new SignalingParameters(getIceServers(), false, remoteUserId, null, null);
+        }
         sendRingingOnce(this.currentCallId);
         callHandler.onInvite(remoteUserId, audio, video, data);
     }
@@ -952,6 +999,10 @@ public class WebrtcClient extends CarrierExtension {
         Log.d(TAG, "handleAnswer: ");
         if (json == null) {
             Log.e(TAG, "handleAnswer: error, json message is null");
+            return;
+        }
+        if (carrierPeerConnectionClient == null) {
+            Log.w(TAG, "handleAnswer: no call to answer");
             return;
         }
         String sdpStr = json.optString(MessageKey.sdp.name(), "");
@@ -1088,6 +1139,9 @@ public class WebrtcClient extends CarrierExtension {
                         break;
                     }
                     handleCandidate(json);
+                    if (callState == CallState.RINGING) {
+                        keptOffer.add(from, json.optString(MessageKey.callId.name(), ""), json.toString());
+                    }
                     break;
                 case REMOVAL_CANDIDATES:
                     if (!isCurrentCallMessage(json)) {
